@@ -1,0 +1,25 @@
+[
+  {
+    "name": "PM Mudra Yojana",
+    "loan": "Up to ₹10 lakh",
+    "eligibility": "18+ years",
+    "documents": [
+      "Aadhaar",
+      "PAN",
+      "Bank Account"
+    ],
+    "description": "Loan for small businesses."
+  },
+  {
+    "name": "PMEGP",
+    "loan": "Up to ₹50 lakh",
+    "eligibility": "New entrepreneurs",
+    "description": "Government subsidy for new business."
+  },
+  {
+    "name": "Stand Up India",
+    "loan": "₹10 lakh - ₹1 crore",
+    "eligibility": "Women and SC/ST entrepreneurs",
+    "description": "Business loan scheme."
+  }
+]
