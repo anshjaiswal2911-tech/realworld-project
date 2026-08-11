@@ -49,6 +49,26 @@
       "avatar": "https://images.unsplash.com/photo-1570295999919-56ceb5ecca61?w=150",
       "isVerified": true,
       "twoFactorEnabled": false
+    },
+    {
+      "id": "u-befjn60s3",
+      "email": "agrahariaditya200611@gmail.com",
+      "name": "Aditya Agrahari",
+      "role": "Team Member",
+      "avatar": "https://lh3.googleusercontent.com/a/ACg8ocIKcjbnGwESNacs6lG0W1649SL6QDC2zMRnnHQgtKK4E_JDZw=s96-c",
+      "isVerified": true,
+      "twoFactorEnabled": false,
+      "authProvider": "google"
+    },
+    {
+      "id": "u-knooc7tb7",
+      "email": "adityaagrahari3000@gmail.com",
+      "name": "Aditya Agrahari",
+      "role": "Team Member",
+      "avatar": "https://lh3.googleusercontent.com/a/ACg8ocLrAatWfBXzgd7rKBCHk7fBR9f2pLfvC2wIiK2K8BeeQWaSOw=s96-c",
+      "isVerified": true,
+      "twoFactorEnabled": false,
+      "authProvider": "google"
     }
   ],
   "organizations": [

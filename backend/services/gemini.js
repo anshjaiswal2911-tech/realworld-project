@@ -28,45 +28,23 @@ dotenv.config();
 //     Implement token refresh via OAuth2 refresh_token flow if needed.
 // ═══════════════════════════════════════════════════════════════════════════
 
-const accessToken =
+const getAccessToken = () =>
   process.env.GOOGLE_GENAI_ACCESS_TOKEN ||
   process.env.GEMINI_API_KEY;
-
-if (!accessToken) {
-  throw new Error(
-    [
-      "Missing Gemini credentials.",
-      "Set one of the following in backend/.env:",
-      "  GEMINI_API_KEY=AIza...        ← classic key from https://aistudio.google.com/apikey",
-      "  GOOGLE_GENAI_ACCESS_TOKEN=AQ. ← OAuth2 Bearer token (expires in ~1h)",
-    ].join("\n")
-  );
-}
-
-// Detect key type for correct auth header
-const isAQToken = accessToken.startsWith("AQ.");
-const isClassicKey = accessToken.startsWith("AIza");
 
 const GEMINI_REST_BASE =
   "https://generativelanguage.googleapis.com/v1beta/models";
 const MODEL = "gemini-2.0-flash";
 
-/**
- * Builds the correct Authorization header for the Gemini API.
- * - AQ. tokens → Authorization: Bearer <token>
- * - AIza keys  → x-goog-api-key: <key>  (via URL param for simplicity)
- */
-function buildAuthHeaders() {
-  if (isAQToken) {
-    return { Authorization: `Bearer ${accessToken}` };
+function buildAuthHeaders(token) {
+  if (token && token.startsWith("AQ.")) {
+    return { Authorization: `Bearer ${token}` };
   }
-  // Classic AIza keys work as x-goog-api-key
-  return { "x-goog-api-key": accessToken };
+  return { "x-goog-api-key": token || "" };
 }
 
 function buildUrl() {
   const base = `${GEMINI_REST_BASE}/${MODEL}:generateContent`;
-  // Classic keys can also be passed as query param as a fallback
   return base;
 }
 
@@ -81,8 +59,13 @@ export async function askGemini(question) {
     throw new Error("question must be a non-empty string");
   }
 
+  const accessToken = getAccessToken();
+  if (!accessToken) {
+    return "AI Copilot is operating in offline mode. Please set GEMINI_API_KEY in backend/.env for live AI responses.";
+  }
+
   const url = buildUrl();
-  const authHeaders = buildAuthHeaders();
+  const authHeaders = buildAuthHeaders(accessToken);
 
   const requestBody = {
     contents: [

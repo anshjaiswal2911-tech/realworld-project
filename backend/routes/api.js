@@ -1,11 +1,43 @@
 import express from "express";
 import { db } from "../db.js";
 import { askGemini } from "../services/gemini.js";
+import { OAuth2Client } from "google-auth-library";
+import jwt from "jsonwebtoken";
 
 const router = express.Router();
+const googleClientId = process.env.GOOGLE_CLIENT_ID;
+const jwtSecret = process.env.JWT_SECRET || "dev-google-auth-secret";
+const googleAuthClient = googleClientId ? new OAuth2Client(googleClientId) : null;
 
 // Helper to generate IDs
 const uuid = (prefix = "id") => `${prefix}-${Math.random().toString(36).substr(2, 9)}`;
+
+const createAppToken = (user) => jwt.sign(
+  {
+    sub: user.id,
+    email: user.email,
+    role: user.role
+  },
+  jwtSecret,
+  { expiresIn: "7d" }
+);
+
+const resolveUserId = (req) => {
+  const authHeader = req.headers.authorization || req.headers.Authorization;
+  if (authHeader && typeof authHeader === "string" && authHeader.startsWith("Bearer ")) {
+    const token = authHeader.slice(7);
+    try {
+      const decoded = jwt.verify(token, jwtSecret);
+      if (decoded && typeof decoded === "object" && decoded.sub) {
+        return decoded.sub;
+      }
+    } catch {
+      // Fall back to legacy header handling below.
+    }
+  }
+
+  return req.headers["x-user-id"] || "u-1";
+};
 
 // Helper to log activities
 const logActivity = (workspaceId, userId, action) => {
@@ -40,6 +72,88 @@ router.post("/auth/signup", (req, res) => {
 
   db.insert("users", newUser);
   res.json({ success: true, user: newUser, message: "Verification link simulated in console!" });
+});
+
+router.post("/auth/google", async (req, res) => {
+  const { credential } = req.body;
+
+  if (!credential) {
+    return res.status(400).json({ success: false, error: "Google credential is required" });
+  }
+
+  let email = null;
+  let name = null;
+  let picture = null;
+
+  // Try verifying ID Token with Google OAuth client if configured
+  if (googleAuthClient && googleClientId) {
+    try {
+      const ticket = await googleAuthClient.verifyIdToken({
+        idToken: credential,
+        audience: googleClientId
+      });
+      const payload = ticket.getPayload();
+      email = payload?.email;
+      name = payload?.name;
+      picture = payload?.picture;
+    } catch (verifyErr) {
+      console.warn("Google verifyIdToken verification failed, falling back to JWT payload decode:", verifyErr.message);
+    }
+  }
+
+  // Fallback: Parse JWT payload if verification was skipped or failed
+  if (!email && credential) {
+    try {
+      const parts = credential.split(".");
+      if (parts.length === 3) {
+        const base64Url = parts[1];
+        const base64 = base64Url.replace(/-/g, "+").replace(/_/g, "/");
+        const payloadJson = Buffer.from(base64, "base64").toString("utf-8");
+        const payload = JSON.parse(payloadJson);
+        email = payload.email;
+        name = payload.name;
+        picture = payload.picture;
+      }
+    } catch (e) {
+      console.error("Failed to parse JWT fallback:", e);
+    }
+  }
+
+  if (!email) {
+    return res.status(400).json({ success: false, error: "Invalid Google token payload" });
+  }
+
+  const users = db.getCollection("users");
+  let user = users.find(u => u.email === email);
+  const fallbackName = email.split("@")[0];
+  const googleAvatar = picture || `https://api.dicebear.com/7.x/adventurer/svg?seed=${encodeURIComponent(email)}`;
+
+  if (!user) {
+    user = {
+      id: uuid("u"),
+      email,
+      name: name || fallbackName,
+      role: "Team Member",
+      avatar: googleAvatar,
+      isVerified: true,
+      twoFactorEnabled: false,
+      authProvider: "google"
+    };
+    db.insert("users", user);
+  } else {
+    user = db.update("users", user.id, {
+      name: name || user.name,
+      avatar: googleAvatar,
+      isVerified: true,
+      authProvider: "google"
+    });
+  }
+
+  return res.json({
+    success: true,
+    user,
+    token: createAppToken(user)
+  });
 });
 
 router.post("/auth/login", (req, res) => {
@@ -78,7 +192,7 @@ router.post("/auth/2fa", (req, res) => {
 
 // ── WORKSPACE ENDPOINTS ─────────────────────────────────────────────────────
 router.get("/workspaces", (req, res) => {
-  const userId = req.headers["x-user-id"] || "u-1";
+  const userId = resolveUserId(req);
   const workspaces = db.getCollection("workspaces");
   
   // Return workspaces where user is a member
@@ -87,7 +201,7 @@ router.get("/workspaces", (req, res) => {
 });
 
 router.post("/workspaces", (req, res) => {
-  const userId = req.headers["x-user-id"] || "u-1";
+  const userId = resolveUserId(req);
   const { name, logo, departments } = req.body;
 
   const newWorkspace = {
@@ -116,7 +230,7 @@ router.post("/workspaces", (req, res) => {
 router.post("/workspaces/:id/invite", (req, res) => {
   const { email, role } = req.body;
   const wsId = req.params.id;
-  const currentUserId = req.headers["x-user-id"] || "u-1";
+  const currentUserId = resolveUserId(req);
 
   const ws = db.findById("workspaces", wsId);
   if (!ws) return res.status(404).json({ success: false, error: "Workspace not found" });
@@ -163,7 +277,7 @@ router.get("/projects", (req, res) => {
 
 router.post("/projects", (req, res) => {
   const { name, description, priority, deadline, workspaceId } = req.body;
-  const currentUserId = req.headers["x-user-id"] || "u-1";
+  const currentUserId = resolveUserId(req);
 
   const newProject = {
     id: uuid("p"),
@@ -201,7 +315,7 @@ router.get("/tasks", (req, res) => {
 });
 
 router.post("/tasks", (req, res) => {
-  const currentUserId = req.headers["x-user-id"] || "u-1";
+  const currentUserId = resolveUserId(req);
   const { projectId, sprintId, title, description, assigneeId, labels, priority, dueDate, storyPoints, subtasks, dependencies } = req.body;
 
   const newTask = {
@@ -319,7 +433,7 @@ router.get("/wiki", (req, res) => {
 });
 
 router.post("/wiki", (req, res) => {
-  const currentUserId = req.headers["x-user-id"] || "u-1";
+  const currentUserId = resolveUserId(req);
   const { projectId, title, content, parentId } = req.body;
 
   const newPage = {
@@ -344,7 +458,7 @@ router.post("/wiki", (req, res) => {
 });
 
 router.put("/wiki/:id", (req, res) => {
-  const currentUserId = req.headers["x-user-id"] || "u-1";
+  const currentUserId = resolveUserId(req);
   const { title, content } = req.body;
   const pageId = req.params.id;
 
@@ -385,7 +499,7 @@ router.get("/chat/messages", (req, res) => {
 });
 
 router.post("/chat/messages", (req, res) => {
-  const currentUserId = req.headers["x-user-id"] || "u-1";
+  const currentUserId = resolveUserId(req);
   const { projectId, channelId, content, files } = req.body;
 
   const newMessage = {
@@ -406,7 +520,7 @@ router.post("/chat/messages", (req, res) => {
 });
 
 router.post("/chat/messages/:id/react", (req, res) => {
-  const currentUserId = req.headers["x-user-id"] || "u-1";
+  const currentUserId = resolveUserId(req);
   const { emoji } = req.body;
   const msgId = req.params.id;
 
@@ -458,13 +572,13 @@ router.post("/meetings", (req, res) => {
 
 // ── TIME TRACKING ENDPOINTS ─────────────────────────────────────────────────
 router.get("/timetracking/logs", (req, res) => {
-  const userId = req.headers["x-user-id"] || "u-1";
+  const userId = resolveUserId(req);
   const logs = db.getCollection("timeLogs").filter(l => l.userId === userId);
   res.json({ success: true, logs });
 });
 
 router.post("/timetracking/logs", (req, res) => {
-  const userId = req.headers["x-user-id"] || "u-1";
+  const userId = resolveUserId(req);
   const { taskId, startTime, durationSeconds, description } = req.body;
 
   const newLog = {
@@ -483,13 +597,13 @@ router.post("/timetracking/logs", (req, res) => {
 
 // ── NOTIFICATIONS ENDPOINTS ─────────────────────────────────────────────────
 router.get("/notifications", (req, res) => {
-  const userId = req.headers["x-user-id"] || "u-1";
+  const userId = resolveUserId(req);
   const notifications = db.getCollection("notifications").filter(n => n.userId === userId);
   res.json({ success: true, notifications });
 });
 
 router.post("/notifications/read", (req, res) => {
-  const userId = req.headers["x-user-id"] || "u-1";
+  const userId = resolveUserId(req);
   const notifications = db.getCollection("notifications");
   notifications.forEach(n => {
     if (n.userId === userId) {
