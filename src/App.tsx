@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef } from "react";
+import { GoogleLogin, type CredentialResponse } from "@react-oauth/google";
 
 // Types
 type Page = "landing" | "auth" | "workspaces" | "app";
@@ -398,12 +399,29 @@ const PlusIcon = ({ size = 16 }) => (
 const uuid = (prefix = "id") => `${prefix}-${Math.random().toString(36).substr(2, 9)}`;
 
 export default function App() {
-  const [page, setPage] = useState<Page>("landing");
+  const [currentUser, setCurrentUser] = useState<User | null>(() => {
+    try {
+      const saved = localStorage.getItem("devfusion_user");
+      return saved ? JSON.parse(saved) : SEED_USERS[1];
+    } catch {
+      return SEED_USERS[1];
+    }
+  });
+  const [page, setPage] = useState<Page>(() => {
+    try {
+      const savedUser = localStorage.getItem("devfusion_user");
+      const savedPage = localStorage.getItem("devfusion_page") as Page;
+      if (savedUser) return savedPage || "app";
+    } catch {}
+    return "landing";
+  });
   const [tab, setTab] = useState<Tab>("dashboard");
   const [isDark, setIsDark] = useState(false);
 
-  // Global Auth/Workspace State with Seed Fallbacks
-  const [currentUser, setCurrentUser] = useState<User | null>(SEED_USERS[1]); // Default logged-in as David Chen Project Manager
+  const [authToken, setAuthToken] = useState(() => {
+    return localStorage.getItem("devfusion_token") || "";
+  });
+  const authTokenRef = useRef(localStorage.getItem("devfusion_token") || "");
   const [workspaces, setWorkspaces] = useState<Workspace[]>(SEED_WORKSPACES);
   const [activeWorkspace, setActiveWorkspace] = useState<Workspace | null>(SEED_WORKSPACES[0]);
   const [projects, setProjects] = useState<Project[]>(SEED_PROJECTS);
@@ -483,10 +501,38 @@ export default function App() {
   });
   const [showColEditor, setShowColEditor] = useState(false);
 
+  // Sync state changes to localStorage for persistent session support
+  useEffect(() => {
+    if (currentUser) {
+      localStorage.setItem("devfusion_user", JSON.stringify(currentUser));
+    } else {
+      localStorage.removeItem("devfusion_user");
+      localStorage.removeItem("devfusion_token");
+      localStorage.removeItem("devfusion_page");
+    }
+  }, [currentUser]);
+
+  useEffect(() => {
+    if (currentUser) {
+      localStorage.setItem("devfusion_page", page);
+    }
+  }, [page, currentUser]);
+
+  const updateAuthToken = (token: string) => {
+    authTokenRef.current = token;
+    setAuthToken(token);
+    if (token) {
+      localStorage.setItem("devfusion_token", token);
+    } else {
+      localStorage.removeItem("devfusion_token");
+    }
+  };
+
   // Fetch API wrapper helper
   const apiFetch = async (endpoint: string, options: RequestInit = {}) => {
     const headers = {
       "Content-Type": "application/json",
+      ...(authTokenRef.current ? { Authorization: `Bearer ${authTokenRef.current}` } : {}),
       "x-user-id": currentUser?.id || "u-2",
       ...(options.headers || {})
     };
@@ -570,16 +616,18 @@ export default function App() {
   // Load Initial Application context
   const loadWorkspaceContext = async (user: User) => {
     setCurrentUser(user);
-    // Fetch workspaces
-    const wsRes = await apiFetch("/workspaces");
-    if (wsRes?.success && wsRes.workspaces.length > 0) {
-      setWorkspaces(wsRes.workspaces);
-      const firstWs = wsRes.workspaces[0];
-      setActiveWorkspace(firstWs);
-      await loadProjectContext(firstWs.id);
-    } else {
-      // Keep using fallback seeds
-      console.log("Using seeded workspaces environment fallback.");
+    try {
+      const wsRes = await apiFetch("/workspaces");
+      if (wsRes?.success && wsRes.workspaces && wsRes.workspaces.length > 0) {
+        setWorkspaces(wsRes.workspaces);
+        const firstWs = wsRes.workspaces[0];
+        setActiveWorkspace(firstWs);
+        await loadProjectContext(firstWs.id);
+      } else {
+        console.log("Using seeded workspaces environment fallback.");
+      }
+    } catch (err) {
+      console.warn("Workspace context loading error, using local fallback:", err);
     }
   };
 
@@ -646,6 +694,9 @@ export default function App() {
       });
       if (res?.success) {
         const user = res.user;
+        if (res.token) {
+          updateAuthToken(res.token);
+        }
         if (user.twoFactorEnabled) {
           setCurrentUser(user);
           setAuthMode("mfa");
@@ -716,12 +767,64 @@ export default function App() {
     }
   };
 
-  const handleGoogleLoginMock = async () => {
-    triggerToast("Google Sign-in portal simulated");
-    const mockGoogleUser = SEED_USERS[1]; // David Chen Project Manager
-    setCurrentUser(mockGoogleUser);
-    await loadWorkspaceContext(mockGoogleUser);
-    setPage("app");
+  const parseGoogleJwt = (token: string) => {
+    try {
+      const base64Url = token.split(".")[1];
+      if (!base64Url) return null;
+      const base64 = base64Url.replace(/-/g, "+").replace(/_/g, "/");
+      const jsonPayload = decodeURIComponent(
+        window
+          .atob(base64)
+          .split("")
+          .map(c => "%" + ("00" + c.charCodeAt(0).toString(16)).slice(-2))
+          .join("")
+      );
+      return JSON.parse(jsonPayload);
+    } catch {
+      return null;
+    }
+  };
+
+  const handleGoogleLoginSuccess = async (credentialResponse: CredentialResponse) => {
+    if (!credentialResponse.credential) {
+      triggerToast("Google sign-in did not return a credential.", "warning");
+      return;
+    }
+
+    const res = await apiFetch("/auth/google", {
+      method: "POST",
+      body: JSON.stringify({ credential: credentialResponse.credential })
+    });
+
+    if (res?.success && res.user) {
+      updateAuthToken(res.token || "");
+      setCurrentUser(res.user);
+      await loadWorkspaceContext(res.user);
+      setPage("app");
+      triggerToast(`Welcome, ${res.user.name}!`);
+      return;
+    }
+
+    // Client-side fallback if backend is offline or backend route returned non-success
+    const jwtPayload = parseGoogleJwt(credentialResponse.credential);
+    if (jwtPayload && jwtPayload.email) {
+      const fallbackUser: User = {
+        id: jwtPayload.sub ? `u-${jwtPayload.sub.slice(-6)}` : uuid("u"),
+        email: jwtPayload.email,
+        name: jwtPayload.name || jwtPayload.email.split("@")[0],
+        role: "Team Member",
+        avatar: jwtPayload.picture || `https://api.dicebear.com/7.x/adventurer/svg?seed=${encodeURIComponent(jwtPayload.email)}`,
+        isVerified: true,
+        twoFactorEnabled: false
+      };
+      setCurrentUser(fallbackUser);
+      await loadWorkspaceContext(fallbackUser);
+      setPage("app");
+      triggerToast(`Welcome, ${fallbackUser.name}!`);
+      return;
+    }
+
+    triggerToast("Google sign-in failed. Check backend logs and Google client ID config.", "warning");
   };
 
   // Workspace Actions
@@ -1414,25 +1517,53 @@ Ensure local database storage permissions are set to write. Include GEMINI_API_K
                 </div>
 
                 <div className="flex flex-col gap-3">
-                  <button
-                    onClick={handleGoogleLoginMock}
-                    className="w-full py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 flex items-center justify-center gap-3 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-all"
-                  >
-                    <svg className="w-4 h-4" viewBox="0 0 24 24"><path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v3.92h6.69c-.29 1.5-1.14 2.77-2.4 3.63v3.02h3.87c2.26-2.08 3.58-5.14 3.58-8.5z"/><path fill="#34A853" d="M12 24c3.24 0 5.97-1.08 7.96-2.91l-3.87-3.02c-1.08.72-2.45 1.16-4.09 1.16-3.15 0-5.81-2.13-6.76-4.99H1.17v3.12A11.98 11.98 0 0 0 12 24z"/><path fill="#FBBC05" d="M5.24 14.24a7.16 7.16 0 0 1 0-4.48V6.64H1.17a11.944 11.944 0 0 0 0 10.72l4.07-3.12z"/><path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.43-3.43A11.99 11.99 0 0 0 1.17 6.64L5.24 9.76c.95-2.86 3.61-4.99 6.76-4.99z"/></svg>
-                    <span>Google Identity Portal</span>
-                  </button>
+                  <div className="w-full rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-2 flex justify-center overflow-hidden">
+                    <GoogleLogin
+                      onSuccess={handleGoogleLoginSuccess}
+                      onError={() => triggerToast("Google sign-in failed to start.", "warning")}
+                      theme={isDark ? "filled_black" : "outline"}
+                      size="large"
+                      shape="pill"
+                      text="continue_with"
+                    />
+                  </div>
                   
-                  <button
-                    onClick={() => {
-                      setAuthMode("signup");
-                      setAuthEmail("pm@devfusion.com");
-                      setAuthPassword("password123");
-                      setAuthName("David PM");
-                    }}
-                    className="w-full py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 text-[10px] text-brand-green font-bold hover:bg-slate-50 dark:hover:bg-slate-800/50"
-                  >
-                    Quick Seed Form Details
-                  </button>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const mockUser: User = {
+                          id: "u-google-demo",
+                          email: "google.user@devfusion.com",
+                          name: "Google Account User",
+                          role: "Project Manager",
+                          avatar: "https://api.dicebear.com/7.x/adventurer/svg?seed=google.user@devfusion.com",
+                          isVerified: true,
+                          twoFactorEnabled: false
+                        };
+                        setCurrentUser(mockUser);
+                        await loadWorkspaceContext(mockUser);
+                        setPage("app");
+                        triggerToast("Signed in via Google Account (Demo Mode)!");
+                      }}
+                      className="flex-1 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 text-[10px] text-brand-blue font-bold hover:bg-slate-50 dark:hover:bg-slate-800/50"
+                    >
+                      Simulate Google Login
+                    </button>
+                    
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAuthMode("signup");
+                        setAuthEmail("pm@devfusion.com");
+                        setAuthPassword("password123");
+                        setAuthName("David PM");
+                      }}
+                      className="flex-1 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 text-[10px] text-brand-green font-bold hover:bg-slate-50 dark:hover:bg-slate-800/50"
+                    >
+                      Quick Seed Form
+                    </button>
+                  </div>
                 </div>
               </>
             )}
